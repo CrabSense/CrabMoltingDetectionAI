@@ -1,0 +1,129 @@
+import hmac
+import io
+import os
+import re
+import uuid
+from pathlib import Path
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
+from pydantic import BaseModel, ConfigDict
+from pydantic.alias_generators import to_camel
+from starlette.concurrency import run_in_threadpool
+
+from app.predictor import ModelNotReadyError, YoloMoltingClassifier
+
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_IMAGE_PIXELS = 20_000_000
+ALLOWED_FORMATS = {"JPEG", "PNG", "WEBP"}
+ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp"}
+ARTIFACT_DIR = Path(os.getenv("CRAB_MOLT_ARTIFACT_DIR", "artifacts")).resolve()
+API_KEY_ENV = "CRAB_MOLT_API_KEY"
+
+app = FastAPI(title="Crab Molting Detection API", version="1.0.0")
+classifier = YoloMoltingClassifier()
+
+
+class DetectionResponse(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+    label: str
+    predicted_label: str
+    confidence: float
+    model_version: str
+    annotated_image_url: str
+
+
+def require_api_key(x_api_key: Annotated[str | None, Header()] = None) -> None:
+    configured_key = os.getenv(API_KEY_ENV, "")
+    if len(configured_key) < 32 or not configured_key.isascii():
+        raise HTTPException(status_code=503, detail="AI service API key is not configured.")
+    if x_api_key is None or not x_api_key.isascii() or not hmac.compare_digest(x_api_key, configured_key):
+        raise HTTPException(status_code=401, detail="Invalid AI service credential.")
+
+
+def decode_image(data: bytes) -> Image.Image:
+    try:
+        with Image.open(io.BytesIO(data)) as source:
+            if source.format not in ALLOWED_FORMATS:
+                raise HTTPException(status_code=415, detail="Only JPEG, PNG, and WebP images are supported.")
+            if source.width * source.height > MAX_IMAGE_PIXELS:
+                raise HTTPException(status_code=413, detail="Image dimensions exceed the allowed limit.")
+            source.verify()
+        with Image.open(io.BytesIO(data)) as source:
+            return source.convert("RGB")
+    except (UnidentifiedImageError, OSError) as error:
+        raise HTTPException(status_code=400, detail="Uploaded file is not a valid image.") from error
+
+
+def save_annotation(image: Image.Image, result: dict[str, str | float]) -> uuid.UUID:
+    image = image.copy()
+    draw = ImageDraw.Draw(image)
+    label = str(result["label"]).upper()
+    confidence = float(result["confidence"])
+    banner_height = min(44, max(32, image.height // 8))
+    draw.rectangle((0, 0, image.width, banner_height), fill=(20, 34, 48))
+    text = f"{label} | {confidence:.1%}"
+    draw.text((10, 8), text, fill=(255, 255, 255), font=ImageFont.load_default())
+
+    artifact_id = uuid.uuid4()
+    ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
+    image.save(ARTIFACT_DIR / f"{artifact_id}.jpg", format="JPEG", quality=90)
+    return artifact_id
+
+
+@app.get("/health/live")
+def live() -> dict[str, str]:
+    return {"status": "live"}
+
+
+@app.get("/health/ready")
+def ready() -> dict[str, bool]:
+    key = os.getenv(API_KEY_ENV, "")
+    return {"ready": classifier.ready and len(key) >= 32 and key.isascii()}
+
+
+@app.post(
+    "/api/v1/detections",
+    response_model=DetectionResponse,
+    dependencies=[Depends(require_api_key)],
+)
+async def detect(image: Annotated[UploadFile, File()]) -> DetectionResponse:
+    if image.content_type is None or image.content_type.lower() not in ALLOWED_CONTENT_TYPES:
+        raise HTTPException(status_code=415, detail="Only JPEG, PNG, and WebP images are supported.")
+
+    data = await image.read(MAX_IMAGE_BYTES + 1)
+    if not data:
+        raise HTTPException(status_code=400, detail="Uploaded image is empty.")
+    if len(data) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Image exceeds the 10 MB limit.")
+
+    decoded = decode_image(data)
+    try:
+        result = await run_in_threadpool(classifier.classify, decoded)
+    except ModelNotReadyError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+    artifact_id = await run_in_threadpool(save_annotation, decoded, result)
+    return DetectionResponse(
+        **result,
+        annotated_image_url=f"/api/v1/annotations/{artifact_id}",
+    )
+
+
+@app.get(
+    "/api/v1/annotations/{artifact_id}",
+    dependencies=[Depends(require_api_key)],
+)
+def get_annotation(artifact_id: uuid.UUID) -> FileResponse:
+    path = ARTIFACT_DIR / f"{artifact_id}.jpg"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Annotated image was not found.")
+    return FileResponse(
+        path,
+        media_type="image/jpeg",
+        filename=f"{artifact_id}.jpg",
+        headers={"Cache-Control": "private, no-store"},
+    )
