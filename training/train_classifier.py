@@ -46,6 +46,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--device", default="0", help="CUDA device, or 'cpu'.")
+    parser.add_argument("--name", default="crab_cls", help="Unique name for this training run.")
     args = parser.parse_args(argv)
 
     import torch
@@ -63,8 +64,8 @@ def main(argv: list[str] | None = None) -> int:
         workers=args.workers,
         device=args.device,
         project="runs",
-        name="crab_cls",
-        exist_ok=True,
+        name=args.name,
+        exist_ok=False,
         patience=12,
         seed=7,
         hsv_h=0.0,
@@ -72,7 +73,9 @@ def main(argv: list[str] | None = None) -> int:
         hsv_v=0.2,
         fliplr=0.5,
     )
-    best = Path("runs/crab_cls/weights/best.pt")
+    best = Path(model.trainer.save_dir) / "weights" / "best.pt"
+    if not best.is_file():
+        sys.exit(f"Training completed but best checkpoint is missing: {best}")
     trained = YOLO(str(best), task="classify")
     names = trained.names
     if set(names.values()) != {"molt", "normal"}:

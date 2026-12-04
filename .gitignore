@@ -6,4 +6,5 @@ artifacts/
 models/
 runs/
 dataset/
+dataset_hybrid*/
 *.py[cod]

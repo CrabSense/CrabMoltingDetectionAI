@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
 from starlette.concurrency import run_in_threadpool
 
-from app.predictor import ModelNotReadyError, YoloMoltingClassifier
+from app.predictor import ModelNotReadyError, YoloHybridPredictor
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_IMAGE_PIXELS = 20_000_000
@@ -23,7 +23,15 @@ ARTIFACT_DIR = Path(os.getenv("CRAB_MOLT_ARTIFACT_DIR", "artifacts")).resolve()
 API_KEY_ENV = "CRAB_MOLT_API_KEY"
 
 app = FastAPI(title="Crab Molting Detection API", version="1.0.0")
-classifier = YoloMoltingClassifier()
+predictor = YoloHybridPredictor()
+
+
+class DetectionBox(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+    class_name: str
+    confidence: float
+    xyxy: list[float]
 
 
 class DetectionResponse(BaseModel):
@@ -34,6 +42,10 @@ class DetectionResponse(BaseModel):
     confidence: float
     model_version: str
     annotated_image_url: str
+    object_count: int
+    classifier_molt_probability: float | None
+    fused_molt_probability: float | None
+    detections: list[DetectionBox]
 
 
 def require_api_key(x_api_key: Annotated[str | None, Header()] = None) -> None:
@@ -58,15 +70,25 @@ def decode_image(data: bytes) -> Image.Image:
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid image.") from error
 
 
-def save_annotation(image: Image.Image, result: dict[str, str | float]) -> uuid.UUID:
+def save_annotation(image: Image.Image, result: dict) -> uuid.UUID:
     image = image.copy()
     draw = ImageDraw.Draw(image)
     label = str(result["label"]).upper()
     confidence = float(result["confidence"])
     banner_height = min(44, max(32, image.height // 8))
     draw.rectangle((0, 0, image.width, banner_height), fill=(20, 34, 48))
-    text = f"{label} | {confidence:.1%}"
+    text = f"{label} | {confidence:.1%} | {result['object_count']} object(s)"
     draw.text((10, 8), text, fill=(255, 255, 255), font=ImageFont.load_default())
+    line_width = max(2, min(image.width, image.height) // 320)
+    for index, detection in enumerate(result["detections"], start=1):
+        x1, y1, x2, y2 = detection["xyxy"]
+        draw.rectangle((x1, y1, x2, y2), outline=(50, 230, 180), width=line_width)
+        draw.text(
+            (x1 + line_width, max(line_width, y1 - 12)),
+            f"OBJECT {index} | {detection['confidence']:.0%}",
+            fill=(50, 230, 180),
+            font=ImageFont.load_default(),
+        )
 
     artifact_id = uuid.uuid4()
     ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
@@ -82,7 +104,7 @@ def live() -> dict[str, str]:
 @app.get("/health/ready")
 def ready() -> dict[str, bool]:
     key = os.getenv(API_KEY_ENV, "")
-    return {"ready": classifier.ready and len(key) >= 32 and key.isascii()}
+    return {"ready": predictor.ready and len(key) >= 32 and key.isascii()}
 
 
 @app.post(
@@ -102,7 +124,7 @@ async def detect(image: Annotated[UploadFile, File()]) -> DetectionResponse:
 
     decoded = decode_image(data)
     try:
-        result = await run_in_threadpool(classifier.classify, decoded)
+        result = await run_in_threadpool(predictor.predict, decoded)
     except ModelNotReadyError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
 

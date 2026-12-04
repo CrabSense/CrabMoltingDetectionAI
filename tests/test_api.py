@@ -21,13 +21,20 @@ def test_detection_returns_classification_and_protected_annotation(monkeypatch, 
     monkeypatch.setenv("CRAB_MOLT_API_KEY", API_KEY)
     monkeypatch.setattr(main, "ARTIFACT_DIR", tmp_path)
     monkeypatch.setattr(
-        main.classifier,
-        "classify",
+        main.predictor,
+        "predict",
         lambda image: {
             "label": "molt",
             "predicted_label": "molt",
             "confidence": 0.93,
             "model_version": "test-v1",
+            "object_count": 2,
+            "classifier_molt_probability": 0.98,
+            "fused_molt_probability": 0.87,
+            "detections": [
+                {"class_name": "object", "confidence": 0.9, "xyxy": [4, 5, 40, 50]},
+                {"class_name": "object", "confidence": 0.8, "xyxy": [42, 5, 60, 30]},
+            ],
         },
     )
 
@@ -43,6 +50,11 @@ def test_detection_returns_classification_and_protected_annotation(monkeypatch, 
     assert payload["predictedLabel"] == "molt"
     assert payload["confidence"] == 0.93
     assert payload["modelVersion"] == "test-v1"
+    assert payload["objectCount"] == 2
+    assert payload["classifierMoltProbability"] == 0.98
+    assert payload["fusedMoltProbability"] == 0.87
+    assert len(payload["detections"]) == 2
+    assert payload["detections"][0]["className"] == "object"
 
     annotation = client.get(
         payload["annotatedImageUrl"],
@@ -79,7 +91,7 @@ def test_detection_returns_unavailable_without_model(monkeypatch):
     def missing_model(image):
         raise ModelNotReadyError("Crab molting model weights are not installed.")
 
-    monkeypatch.setattr(main.classifier, "classify", missing_model)
+    monkeypatch.setattr(main.predictor, "predict", missing_model)
     response = client.post(
         "/api/v1/detections",
         headers={"X-API-Key": API_KEY},
