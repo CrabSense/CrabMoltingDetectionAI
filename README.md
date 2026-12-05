@@ -117,11 +117,18 @@ python training\evaluate_hybrid.py `
   --classifier runs\crab_crop_classifier\weights\best.pt `
   --device 0 --conf 0.35 --crop-margin 0.35 --threshold 0.5
 
+# Reports train/validation image counts and Accuracy, Precision, Recall, and F1.
+
 # Copy the selected checkpoints to the API's local model paths.
 New-Item -ItemType Directory -Force models | Out-Null
 Copy-Item runs\detect\crab_detector\weights\best.pt models\detector_best.pt
 Copy-Item runs\crab_crop_classifier\weights\best.pt models\classifier_best.pt
 ```
+
+The evaluator prints image counts for each label in train and validation, then
+Accuracy, Precision, Recall, and F1 for count-only, crop-classifier-only, and
+each fusion weight on the held-out validation images. A detector miss counts as
+an error (false negative for molt images, false positive for normal images).
 
 The output directory must not already exist; choose a fresh `--out` and `--name`
 for each run so datasets and prior checkpoints are not overwritten. Use a

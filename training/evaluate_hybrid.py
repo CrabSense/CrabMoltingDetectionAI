@@ -4,20 +4,101 @@ import json
 import sys
 from pathlib import Path
 
-from predict_hybrid import predict_hybrid
+if __package__:
+    from .predict_hybrid import predict_hybrid
+else:
+    from predict_hybrid import predict_hybrid
 
 
-def report(title, truths, predictions):
-    tp = sum(actual == "molt" and predicted == "molt" for actual, predicted in zip(truths, predictions))
-    tn = sum(actual == "normal" and predicted == "normal" for actual, predicted in zip(truths, predictions))
-    fp = sum(actual == "normal" and predicted == "molt" for actual, predicted in zip(truths, predictions))
-    fn = sum(actual == "molt" and predicted == "normal" for actual, predicted in zip(truths, predictions))
+def image_counts(rows):
+    counts = {
+        split: {"molt": 0, "normal": 0}
+        for split in ("train", "val")
+    }
+    for row in rows:
+        split = row["split"]
+        label = row["label"]
+        if split not in counts or label not in counts[split]:
+            raise ValueError(f"Unexpected split or label in manifest: {split!r}, {label!r}")
+        counts[split][label] += 1
+    return counts
+
+
+def manifest_image_path(row, manifest_path):
+    source = Path(row["source"])
+    if source.is_file():
+        return source
+
+    detector_image = Path(row["detector_image"])
+    if detector_image.is_file():
+        return detector_image
+
+    prepared_image = (
+        manifest_path.parent
+        / "detect"
+        / "images"
+        / row["split"]
+        / detector_image.name
+    )
+    if prepared_image.is_file():
+        return prepared_image
+    raise FileNotFoundError(
+        f"Image not found for manifest record; checked {source} and {prepared_image}"
+    )
+
+
+def classification_metrics(truths, predictions):
+    if len(truths) != len(predictions) or not truths:
+        raise ValueError("Truths and predictions must have the same non-zero length.")
+
+    tp = tn = fp = fn = 0
+    for actual, predicted in zip(truths, predictions):
+        if actual not in ("molt", "normal"):
+            raise ValueError(f"Unexpected true label: {actual!r}")
+        if predicted == "no_object":
+            # An abstention is an error: false negative for molt, false positive for normal.
+            if actual == "molt":
+                fn += 1
+            else:
+                fp += 1
+        elif actual == "molt" and predicted == "molt":
+            tp += 1
+        elif actual == "normal" and predicted == "normal":
+            tn += 1
+        elif actual == "normal" and predicted == "molt":
+            fp += 1
+        elif actual == "molt" and predicted == "normal":
+            fn += 1
+        else:
+            raise ValueError(f"Unexpected prediction: {predicted!r}")
+
     total = len(truths)
     precision = tp / (tp + fp) if tp + fp else 0.0
     recall = tp / (tp + fn) if tp + fn else 0.0
-    print(f"{title}: accuracy={(tp + tn) / total:.1%} ({tp + tn}/{total}), "
-          f"precision={precision:.1%}, recall={recall:.1%}")
-    print(f"  TP={tp} TN={tn} FP={fp} FN={fn}")
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    return {
+        "accuracy": (tp + tn) / total,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "tp": tp,
+        "tn": tn,
+        "fp": fp,
+        "fn": fn,
+    }
+
+
+def report(title, truths, predictions):
+    metrics = classification_metrics(truths, predictions)
+    print(
+        f"{title}: Accuracy={metrics['accuracy']:.2%}, "
+        f"Precision={metrics['precision']:.2%}, "
+        f"Recall={metrics['recall']:.2%}, F1={metrics['f1']:.2%}"
+    )
+    print(
+        f"  TP={metrics['tp']} TN={metrics['tn']} "
+        f"FP={metrics['fp']} FN={metrics['fn']}"
+    )
 
 
 def main(argv=None):
@@ -43,9 +124,24 @@ def main(argv=None):
     if not manifest_path.is_file():
         sys.exit(f"Manifest not found: {manifest_path}")
     with manifest_path.open("r", encoding="utf-8") as stream:
-        rows = [row for row in json.load(stream) if row["split"] == "val"]
+        manifest_rows = json.load(stream)
+    if not isinstance(manifest_rows, list):
+        sys.exit("Manifest must contain a list of image records.")
+    try:
+        counts = image_counts(manifest_rows)
+    except (KeyError, ValueError) as error:
+        sys.exit(f"Invalid manifest: {error}")
+    rows = [row for row in manifest_rows if row["split"] == "val"]
     if not rows:
         sys.exit("Manifest contains no validation images.")
+
+    print("Image counts by label and split (manifest):")
+    for split in ("train", "val"):
+        split_counts = counts[split]
+        print(
+            f"  {split}: molt={split_counts['molt']}, "
+            f"normal={split_counts['normal']}, total={sum(split_counts.values())}"
+        )
 
     import torch
     from ultralytics import YOLO
@@ -61,8 +157,12 @@ def main(argv=None):
     no_detection = 0
     for row in rows:
         actual = row["label"]
+        try:
+            image_path = manifest_image_path(row, manifest_path)
+        except (KeyError, OSError) as error:
+            sys.exit(f"Invalid manifest image reference: {error}")
         result = predict_hybrid(
-            row["source"], detector, classifier, args.device, args.conf,
+            image_path, detector, classifier, args.device, args.conf,
             args.crop_margin, 1.0, args.threshold,
         )
         truths.append(actual)
@@ -82,7 +182,11 @@ def main(argv=None):
                 probability = weight * classifier_probability + (1.0 - weight) * count_probability
                 predictions.append("molt" if probability >= args.threshold else "normal")
 
-    print(f"End-to-end validation: {len(rows)} images; detector returned no boxes for {no_detection}.")
+    print(
+        f"End-to-end validation: {len(rows)} images; "
+        f"detector returned no boxes for {no_detection}."
+    )
+    print("No-detection predictions count as errors in the reported metrics.")
     report("Count only", truths, count_predictions)
     report("Crop classifier only", truths, classifier_predictions)
     for weight, predictions in fused_predictions.items():
