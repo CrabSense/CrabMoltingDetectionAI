@@ -52,6 +52,45 @@ object: 0.25; two or more: 0.75) with classifier weight `0.6` by default. Set
 If no object is detected, the service returns `uncertain`, with zero
 confidence and no classifier probability.
 
+### Single-crab rail camera
+
+Set `CRAB_MOLT_RAIL_MODE=1` for a camera framing one crab box at a time.
+Use a distinct `CRAB_MOLT_MODEL_VERSION` for this configuration. Restart
+the service after changing either setting. The default is off. This option
+applies to both detection and preview requests, with the same checkpoints.
+
+* Keep the stronger of two detections covering at least 65% of the smaller
+  box. Counts and annotation coordinates describe the retained boxes.
+* For one region, average classifier probabilities from the original crop
+  and its horizontal mirror. For two regions, replicate edge pixels to pad
+  the crop to a square if center cropping would remove over 25% of either
+  region. This preserves the view of a separated crab and shell.
+* Send a potential molt to review when the third detection scores at least
+  80% of the second, or all regions are within 1% of a frame edge and each
+  scores below 0.65. These checks flag possible obstructions or fragments.
+  The underlying score and `predictedLabel` remain available for diagnostics.
+  Use `label` to decide whether to alert. An `uncertain` frame always yields
+  a `review` pair.
+
+These heuristics assume a single occupant. Evaluate both classes on new
+boxes and capture sessions before using them with another camera. Count
+reviewed frames separately from correct predictions and missed molts.
+The training evaluator below reports the original fusion baseline.
+
+### Temporary rail comparisons
+
+`POST /api/v1/preview/compare` requires the existing server API key. It accepts
+JSON fields `previous` and `current`, each a base64 JPEG (up to 4 MiB decoded)
+from the same box. The service processes both frames in memory with the same
+hybrid model. It returns the two labels, model confidences, detection counts,
+model version and a decision. This route never creates an annotation or
+uploads a file. The readiness response advertises `previewComparison: true`.
+
+A transition from normal to molt returns `newMolt`. Two molt predictions
+return `stillMolt` and two normal predictions return `normal`. Other
+transitions or missing detections return `review`. These are prompts for
+visual inspection. The preview does not record a harvest.
+
 ## Run locally
 
 ```powershell

@@ -8,6 +8,8 @@ from typing import Any
 
 from PIL import Image
 
+from app.rail_frame import ambiguous_scene, distinct_boxes, preserve_pair
+
 
 class ModelNotReadyError(Exception):
     pass
@@ -32,6 +34,7 @@ class YoloHybridPredictor:
             os.getenv("CRAB_MOLT_CLASSIFIER_WEIGHT", "0.6")
         )
         self._crop_margin = float(os.getenv("CRAB_MOLT_CROP_MARGIN", "0.35"))
+        self._rail_mode = os.getenv("CRAB_MOLT_RAIL_MODE", "0").strip().lower() in {"1", "true"}
         self._device = os.getenv("CRAB_MOLT_DEVICE", "cpu")
         thresholds = (
             self._confidence_threshold,
@@ -104,6 +107,15 @@ class YoloHybridPredictor:
         self._detector = detector
         self._classifier = classifier
 
+    def _molt_probability(self, crop: Image.Image) -> float:
+        result = self._classifier.predict(
+            source=crop, imgsz=256, device=self._device, verbose=False,
+        )[0]
+        if result.probs is None:
+            raise ValueError("Classifier did not return class probabilities.")
+        index = next(int(i) for i, name in result.names.items() if str(name).strip().lower() == "molt")
+        return float(result.probs.data[index])
+
     def predict(self, image: Image.Image) -> dict[str, Any]:
         with self._lock:
             self._load_models()
@@ -124,6 +136,8 @@ class YoloHybridPredictor:
                         "xyxy": [float(value) for value in box.xyxy[0].tolist()],
                     })
 
+            if self._rail_mode:
+                boxes = distinct_boxes(boxes)
             if not boxes:
                 return {
                     "label": "uncertain",
@@ -137,21 +151,11 @@ class YoloHybridPredictor:
                 }
 
             crop = self._expanded_crop(image.convert("RGB"), boxes)
-            classification = self._classifier.predict(
-                source=crop,
-                imgsz=256,
-                device=self._device,
-                verbose=False,
-            )[0]
-            if classification.probs is None:
-                raise ValueError("Classifier did not return class probabilities.")
-            class_indices = {
-                str(name).strip().lower(): int(index)
-                for index, name in classification.names.items()
-            }
-            molt_probability = float(
-                classification.probs.data[class_indices["molt"]]
-            )
+            molt_probability = self._molt_probability(crop)
+            if self._rail_mode and len(boxes) == 1:
+                # There is no second independent region to support the count prior.
+                mirror = self._molt_probability(crop.transpose(Image.Transpose.FLIP_LEFT_RIGHT))
+                molt_probability = (molt_probability + mirror) / 2
             count_probability = 0.25 if len(boxes) == 1 else 0.75
             fused_probability = (
                 self._classifier_weight * molt_probability
@@ -164,6 +168,8 @@ class YoloHybridPredictor:
                 if confidence >= self._confidence_threshold
                 else "uncertain"
             )
+            if self._rail_mode and label == "molt" and ambiguous_scene(boxes, image.size):
+                label = "uncertain"
             return {
                 "label": label,
                 "predicted_label": predicted_label,
@@ -191,4 +197,7 @@ class YoloHybridPredictor:
         )
         if coordinates[2] <= coordinates[0] or coordinates[3] <= coordinates[1]:
             raise ValueError("Detector returned an invalid object crop.")
-        return image.crop(coordinates)
+        crop = image.crop(coordinates)
+        if self._rail_mode and len(boxes) == 2:
+            return preserve_pair(crop, boxes, coordinates[:2])
+        return crop
